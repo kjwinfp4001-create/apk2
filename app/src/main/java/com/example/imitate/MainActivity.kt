@@ -69,7 +69,7 @@ class MainActivity : Activity() {
         head.addView(label("IMITATION", 12f, SUB, mono = true))
         root.addView(head); root.addView(line(2))
 
-        root.addView(label("준비 3단계", 12f, SUB, true).apply { setPadding(0, dp(20), 0, dp(4)) })
+        root.addView(label("준비 단계", 12f, SUB, true).apply { setPadding(0, dp(20), 0, dp(4)) })
         steps = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(steps)
 
@@ -107,6 +107,17 @@ class MainActivity : Activity() {
         setContentView(ScrollView(this).apply { isFillViewport = true; setBackgroundColor(BG); addView(root) })
     }
 
+    private val shBinder = rikka.shizuku.Shizuku.OnBinderReceivedListener { ui.post { refresh() } }
+    private val shPerm = rikka.shizuku.Shizuku.OnRequestPermissionResultListener { _, _ -> ui.post { refresh() } }
+    override fun onStart() {
+        super.onStart()
+        try { rikka.shizuku.Shizuku.addBinderReceivedListenerSticky(shBinder); rikka.shizuku.Shizuku.addRequestPermissionResultListener(shPerm) } catch (_: Throwable) {}
+    }
+    override fun onStop() {
+        super.onStop()
+        try { rikka.shizuku.Shizuku.removeBinderReceivedListener(shBinder); rikka.shizuku.Shizuku.removeRequestPermissionResultListener(shPerm) } catch (_: Throwable) {}
+    }
+
     override fun onResume() { super.onResume(); dropOldModel(); refresh(); tick() }
 
     /** AI 형식이 바뀌었으면 예전 AI는 지우고 다시 학습하라고 알림 (모은 데이터는 그대로) */
@@ -137,6 +148,24 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
         steps.addView(step(3, "화면 캡처", "\"전체 화면\" 선택", ImitService.alive) {})
+        if (p.getInt("recMode", 0) == 2) {
+            val st = shizukuState()
+            steps.addView(step(4, "Shizuku 연결", when (st) {
+                0 -> "Shizuku 앱을 깔고 \"시작\"을 누르세요 (눌러서 열기)"
+                1 -> "눌러서 권한 허용"
+                else -> null
+            }, st == 2) {
+                when (shizukuState()) {
+                    0 -> {
+                        val i = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                            ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=moe.shizuku.privileged.api"))
+                        try { startActivity(i) } catch (_: Exception) { toast("Shizuku 앱을 열 수 없어요") }
+                    }
+                    1 -> try { rikka.shizuku.Shizuku.requestPermission(9) } catch (_: Throwable) { toast("Shizuku가 꺼져 있어요") }
+                    else -> toast("이미 연결됐어요")
+                }
+            })
+        }
 
         modes.removeAllViews()
         for ((i, t) in listOf("녹화", "학습", "실행").withIndex()) {
@@ -159,6 +188,15 @@ class MainActivity : Activity() {
         val drag = p.getBoolean("drag", false)
         settings.addView(row("드래그 배우기", "켜면 시작점→끝점 드래그도 배움 (손을 뗀 뒤에 게임에 전달)",
             if (drag) "켜짐" else "꺼짐", drag) { p.edit().putBoolean("drag", !drag).apply(); refresh() })
+        settings.addView(line())
+        val rm = p.getInt("recMode", 0)
+        settings.addView(row("녹화 방식", when (rm) {
+            1 -> "실시간 전달(실험): 누르는 순간부터 게임에 보냄. 한 손가락만 실시간, 안 되는 폰이면 기본으로 돌아감"
+            2 -> "Shizuku: 터치를 직접 읽어서 게임이 평소대로 바로 반응 (Shizuku 앱 필요)"
+            else -> "기본: 손을 다 뗀 뒤에 게임에 보냄 (모든 폰)"
+        }, when (rm) { 1 -> "실시간"; 2 -> "Shizuku"; else -> "기본" }, rm != 0) {
+            p.edit().putInt("recMode", (rm + 1) % 3).apply(); refresh()
+        })
         settings.addView(line())
         val conf = p.getInt("conf", 60)
         settings.addView(row("누를 확신", "AI가 이 정도 이상 확신할 때만 누름 (눌러서 바꾸기)", "$conf%", false) {
@@ -336,7 +374,9 @@ class MainActivity : Activity() {
                 if (training) { toast("학습이 끝난 뒤에 시작하세요"); return }
                 if (mode == 2 && !Data.modelFile(this).exists()) { toast("먼저 학습하세요"); return }
                 if (!Settings.canDrawOverlays(this)) { toast("1단계: 다른 앱 위에 표시를 먼저 허용하세요"); return }
-                if (TouchService.inst == null) { toast("2단계: 접근성 서비스를 먼저 켜세요"); return }
+                val shz = mode == 0 && p.getInt("recMode", 0) == 2
+                if (!shz && TouchService.inst == null) { toast("2단계: 접근성 서비스를 먼저 켜세요"); return }
+                if (shz && shizukuState() != 2) { toast("4단계: Shizuku를 먼저 연결하세요"); return }
                 @Suppress("DEPRECATION")
                 startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), REQ_CAP)
             }

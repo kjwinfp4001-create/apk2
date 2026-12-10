@@ -63,7 +63,7 @@ class ImitService : Service() {
     private var downFrame: ByteArray? = null
     private var downT = 0L
     /** 손가락 하나: 지나간 점들, 누른 시각, 뗀 시각 */
-    private class Ptr(val t0: Long) { val pts = ArrayList<Pair<Float, Float>>(); var t1 = -1L }
+    private class Ptr(val t0: Long) { val pts = ArrayList<Pair<Float, Float>>(); var t1 = -1L; var id = -1 }
     private val active = HashMap<Int, Ptr>()
     private val finished = ArrayList<Ptr>()
     private var recTaps = 0; private var recDrags = 0; private var recMulti = 0; private var recNones = 0
@@ -129,7 +129,7 @@ class ImitService : Service() {
             }
             setupCapture()
             bg.postDelayed(ticker, 200)
-            if (mode == 0) addLayer()
+            if (mode == 0) { if (recMode == 2) startShizuku() else addLayer() }
             showPanel()
             alive = true
             updateStatus()
@@ -287,53 +287,151 @@ class ImitService : Service() {
         try { wm.updateViewLayout(v, lp) } catch (_: Exception) {}
     }
 
+    // 녹화 방식: 0=기본(손 뗀 뒤 전달), 1=실시간 전달(실험), 2=Shizuku(터치 직접 읽기)
+    private val recMode get() = prefs.getInt("recMode", 0)
+    private var liveId = -1             // 실시간으로 보내는 손가락
+    private var liveFin: (() -> Unit)? = null
+    private var outPending = 0          // 게임에 보내는 중인 것 수 (0이 되면 막 다시 켬)
+    private var modeMsg = ""
+    private var shErr = ""
+    private var sh: ShizukuTouch? = null
+    private val shIgnored = HashSet<Int>()
+
     private fun onLayerTouch(e: MotionEvent) {
         val t = now()
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                touching = true; downT = t
-                downFrame = latest?.copyOf()
-                active.clear(); finished.clear()
-                addPtr(e, e.actionIndex, t)
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val i = e.actionIndex; val id = e.getPointerId(i)
+                val first = active.isEmpty() && finished.isEmpty()
+                ptrDown(id, e.getRawX(i), e.getRawY(i), t)
+                if (first && recMode == 1 && running) startLive(id, e.getRawX(i), e.getRawY(i))
             }
-            MotionEvent.ACTION_POINTER_DOWN -> addPtr(e, e.actionIndex, t)
             MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) {
-                val p = active[e.getPointerId(i)] ?: continue
-                val l = p.pts.last()
-                if (p.pts.size < 60 && hypot(e.getRawX(i) - l.first, e.getRawY(i) - l.second) > dp(8f)) p.pts.add(e.getRawX(i) to e.getRawY(i))
+                val id = e.getPointerId(i)
+                ptrMove(id, e.getRawX(i), e.getRawY(i))
+                if (id == liveId) TouchService.inst?.liveMove(e.getRawX(i), e.getRawY(i))
             }
-            MotionEvent.ACTION_POINTER_UP -> endPtr(e, e.actionIndex, t)
-            MotionEvent.ACTION_UP -> { endPtr(e, e.actionIndex, t); finishGesture() }
-            MotionEvent.ACTION_CANCEL -> { touching = false; active.clear(); finished.clear(); lastTouchEnd = t }
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
+                val i = e.actionIndex; val id = e.getPointerId(i)
+                ptrUp(id, e.getRawX(i), e.getRawY(i), t)
+                if (id == liveId) TouchService.inst?.liveUp(e.getRawX(i), e.getRawY(i))
+                if (active.isEmpty()) finishGesture(true)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (liveId != -1) liveFailed()
+                touching = false; active.clear(); finished.clear(); lastTouchEnd = t
+            }
         }
     }
 
-    private fun addPtr(e: MotionEvent, i: Int, t: Long) {
+    private fun ptrDown(id: Int, x: Float, y: Float, t: Long) {
+        if (active.isEmpty() && finished.isEmpty()) { touching = true; downT = t; downFrame = latest?.copyOf() }
         if (active.size + finished.size >= 10) return
-        active[e.getPointerId(i)] = Ptr(t).apply { pts.add(e.getRawX(i) to e.getRawY(i)) }
+        active[id] = Ptr(t).apply { pts.add(x to y); this.id = id }
     }
 
-    private fun endPtr(e: MotionEvent, i: Int, t: Long) {
-        val p = active.remove(e.getPointerId(i)) ?: return
-        p.pts.add(e.getRawX(i) to e.getRawY(i)); p.t1 = t
+    private fun ptrMove(id: Int, x: Float, y: Float) {
+        val p = active[id] ?: return
+        val l = p.pts.last()
+        if (p.pts.size < 60 && hypot(x - l.first, y - l.second) > dp(8f)) p.pts.add(x to y)
+    }
+
+    private fun ptrUp(id: Int, x: Float, y: Float, t: Long) {
+        val p = active.remove(id) ?: return
+        p.pts.add(x to y); p.t1 = t
         finished.add(p)
+    }
+
+    // ---------- 게임에 보내는 중 표시 (막 통과) ----------
+    private fun outStart() { outPending++; passing = true; setTouchable(false) }
+    private fun outDone() {
+        outPending = maxOf(0, outPending - 1)
+        if (outPending == 0) { passing = false; if (running && recMode != 2) setTouchable(true) }
+    }
+    /** 한 번만 끝나게 */
+    private fun once(f: () -> Unit): () -> Unit { var done = false; return { if (!done) { done = true; f() } } }
+
+    // ---------- 실시간 전달 (실험) ----------
+    private fun startLive(id: Int, x: Float, y: Float) {
+        val ts = TouchService.inst ?: return
+        liveId = id
+        outStart()
+        val fin = once { ui.post { outDone() } }
+        liveFin = fin
+        ui.postDelayed({ ts.liveDown(x, y, onFail = { ui.post { liveFailed() } }, onDone = { fin() }) }, 20)
+    }
+
+    /** 이 폰은 실시간이 안 됨 → 기본 방식으로 */
+    private fun liveFailed() {
+        if (recMode == 1) {
+            prefs.edit().putInt("recMode", 0).apply()
+            modeMsg = "이 폰은 실시간 전달이 안 돼요 → 기본 방식으로 바꿨어요"
+        }
+        liveFin?.invoke(); liveFin = null; liveId = -1
+        updateStatus()
+    }
+
+    // ---------- Shizuku: 터치 직접 읽기 ----------
+    private fun startShizuku() {
+        @Suppress("DEPRECATION")
+        val disp = wm.defaultDisplay
+        sh = ShizukuTouch(
+            map = { nx, ny ->
+                val s = screenSize(); val w = s.x.toFloat(); val h = s.y.toFloat()
+                when (disp.rotation) {
+                    android.view.Surface.ROTATION_90 -> ny * w to (1 - nx) * h
+                    android.view.Surface.ROTATION_180 -> (1 - nx) * w to (1 - ny) * h
+                    android.view.Surface.ROTATION_270 -> (1 - ny) * w to nx * h
+                    else -> nx * w to ny * h
+                }
+            },
+            ev = { type, id, x, y -> ui.post { onShizuku(type, id, x, y) } },
+            err = { m -> ui.post { shErr = m; updateStatus() } }
+        ).also { it.start() }
+    }
+
+    private fun inPanel(x: Float, y: Float): Boolean {
+        val p = panel ?: return false
+        val loc = IntArray(2); p.getLocationOnScreen(loc)
+        return x >= loc[0] && x <= loc[0] + p.width && y >= loc[1] && y <= loc[1] + p.height
+    }
+
+    private fun onShizuku(type: Int, id: Int, x: Float, y: Float) {
+        val t = now()
+        when (type) {
+            0 -> {
+                // 패널을 누른 건 기록하지 않음
+                if (!running || inPanel(x, y)) { shIgnored.add(id); return }
+                shIgnored.remove(id); ptrDown(id, x, y, t)
+            }
+            1 -> if (id !in shIgnored) ptrMove(id, x, y)
+            else -> {
+                if (shIgnored.remove(id)) return
+                ptrUp(id, x, y, t)
+                if (active.isEmpty()) finishGesture(false)   // 게임은 이미 직접 받았으니 다시 안 보냄
+            }
+        }
     }
 
     private fun isDrag(p: Ptr) = hypot(p.pts.last().first - p.pts[0].first, p.pts.last().second - p.pts[0].second) > dp(24f)
     private fun cell(pt: Pair<Float, Float>) = cellOf(pt.first / scrW, pt.second / scrH)
 
-    /** 손가락을 다 떼면: 장면 저장 + 누른 그대로 게임에 보내기 */
-    private fun finishGesture() {
+    /** 손가락을 다 떼면: 장면 저장 + (send면) 누른 그대로 게임에 보내기 */
+    private fun finishGesture(send: Boolean) {
         val list = finished.sortedBy { it.t0 }
+        val lid = liveId; liveId = -1
         touching = false; lastTouchEnd = now()
         active.clear(); finished.clear()
         if (list.isEmpty()) return
         val frame = downFrame
         if (running && frame != null && scrW > 0) record(frame, list)
-        val strokes = list.map { p ->
-            Stroke(if (isDrag(p)) ArrayList(p.pts) else listOf(p.pts[0]), p.t0 - downT, (p.t1 - p.t0).coerceAtLeast(1))
+        if (send) {
+            // 실시간으로 이미 보낸 손가락은 빼고 나머지만
+            val strokes = list.filter { it.id != lid }.map { p ->
+                Stroke(if (isDrag(p)) ArrayList(p.pts) else listOf(p.pts[0]), p.t0 - downT, (p.t1 - p.t0).coerceAtLeast(1))
+            }
+            if (strokes.isNotEmpty()) passThrough(strokes)
         }
-        passThrough(strokes)
         updateStatus()
     }
 
@@ -359,11 +457,10 @@ class ImitService : Service() {
         val ts = TouchService.inst
         if (ts == null) { updateStatus(); return }
         val total = strokes.maxOf { it.start + it.dur }
-        passing = true
-        setTouchable(false)
-        val back = Runnable { if (passing) { passing = false; if (running) setTouchable(true) } }
-        ui.postDelayed(back, total + 1500)   // 혹시 끝 알림이 안 와도 다시 켜기
-        ui.postDelayed({ ts.strokes(strokes) { ui.postDelayed({ ui.removeCallbacks(back); back.run() }, 30) } }, 30)
+        outStart()
+        val fin = once { outDone() }
+        ui.postDelayed({ fin() }, total + 1500)   // 혹시 끝 알림이 안 와도 다시 켜기
+        ui.postDelayed({ ts.strokes(strokes) { ui.postDelayed({ fin() }, 30) } }, 30)
     }
 
     // ---------- 패널 ----------
@@ -441,15 +538,18 @@ class ImitService : Service() {
     private fun toggleRun() {
         if (mode == 2 && net == null) { updateStatus(); return }
         running = !running
-        if (mode == 0) setTouchable(running)
+        if (mode == 0 && recMode != 2) setTouchable(running)
+        modeMsg = ""
         updateStatus()
     }
 
     private fun updateStatus() {
         val name = if (mode == 0) "녹화" else "실행"
-        stateText?.text = if (running) "$name 중" else "$name 멈춤"
+        val how = if (mode == 0) when (recMode) { 1 -> " · 실시간"; 2 -> " · Shizuku"; else -> "" } else ""
+        stateText?.text = (if (running) "$name 중" else "$name 멈춤") + how
         val warn = when {
-            TouchService.inst == null -> "접근성 서비스가 꺼져 있어요"
+            mode == 0 && recMode == 2 && shErr.isNotEmpty() -> shErr
+            TouchService.inst == null && !(mode == 0 && recMode == 2) -> "접근성 서비스가 꺼져 있어요"
             mode == 2 && net == null -> "먼저 앱에서 학습하세요"
             else -> null
         }
@@ -457,7 +557,8 @@ class ImitService : Service() {
             if (warn != null) { text = warn; setTextColor(WARN) }
             else {
                 setTextColor(INK)
-                text = if (mode == 0) "모은 데이터 ${Data.count(this@ImitService)}\n탭 +$recTaps · 드래그 +$recDrags · 동시 +$recMulti · 가만히 +$recNones"
+                text = if (mode == 0) "모은 데이터 ${Data.count(this@ImitService)}\n탭 +$recTaps · 드래그 +$recDrags · 동시 +$recMulti · 가만히 +$recNones" +
+                    if (modeMsg.isNotEmpty()) "\n$modeMsg" else ""
                 else "판단 $judge\n누른 수 $actions" +
                     if (rlhf) "\n좋아요 $likes · 싫어요 $dislikes" + (if (fbMsg.isNotEmpty()) " · $fbMsg" else "") else ""
             }
@@ -474,6 +575,7 @@ class ImitService : Service() {
         bg.removeCallbacks(ticker)
         try { panel?.let { wm.removeView(it) } } catch (_: Exception) {}
         try { layer?.let { wm.removeView(it) } } catch (_: Exception) {}
+        sh?.stop()
         vd?.release(); reader?.close(); proj?.stop()
         bg.looper.quitSafely()
         super.onDestroy()
