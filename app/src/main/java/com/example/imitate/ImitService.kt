@@ -117,6 +117,7 @@ class ImitService : Service() {
                 net = if (m.loadFrom(Data.modelFile(this))) m else null
             }
             setupCapture()
+            bg.postDelayed(ticker, 200)
             if (mode == 0) addLayer()
             showPanel()
             alive = true
@@ -183,15 +184,26 @@ class ImitService : Service() {
             lastFrameT = t
             val f = shrink(img)
             latest = f
-            if (!running) return
-            if (mode == 0) {
-                // 아무것도 안 누를 때의 화면도 "가만히"로 가끔 저장
-                if (!touching && !passing && t - lastTouchEnd > 800 && t - lastNone > 1500) {
-                    lastNone = t; Data.add(this, Sample(f, 0, 0, 0)); recNones++
-                    ui.post { updateStatus() }
-                }
-            } else runStep(f, t)
         } finally { img.close() }
+    }
+
+    /** 화면이 안 바뀌면 캡처가 새 화면을 안 보내므로, 마지막 화면으로 0.2초마다 계속 판단 */
+    private val ticker = object : Runnable {
+        override fun run() {
+            try {
+                val f = latest
+                if (running && f != null) {
+                    val t = now()
+                    if (mode == 0) {
+                        // 아무것도 안 누를 때의 화면도 "가만히"로 가끔 저장
+                        if (!touching && !passing && t - lastTouchEnd > 800 && t - lastNone > 1500) {
+                            lastNone = t; Data.add(this@ImitService, Sample(f, 0, 0, 0)); recNones++
+                            ui.post { updateStatus() }
+                        }
+                    } else runStep(f, t)
+                }
+            } finally { bg.postDelayed(this, 200) }
+        }
     }
 
     // ---------- 실행 ----------
@@ -373,6 +385,7 @@ class ImitService : Service() {
 
     override fun onDestroy() {
         alive = false; running = false
+        bg.removeCallbacks(ticker)
         try { panel?.let { wm.removeView(it) } } catch (_: Exception) {}
         try { layer?.let { wm.removeView(it) } } catch (_: Exception) {}
         vd?.release(); reader?.close(); proj?.stop()
