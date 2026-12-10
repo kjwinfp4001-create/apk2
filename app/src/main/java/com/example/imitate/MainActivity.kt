@@ -121,6 +121,9 @@ class MainActivity : Activity() {
     override fun onResume() { super.onResume(); dropOldModel(); refresh(); tick() }
 
     /** AI 형식이 바뀌었으면 예전 AI는 지우고 다시 학습하라고 알림 (모은 데이터는 그대로) */
+    private val SHIZUKU = "moe.shizuku.privileged.api"
+    private fun shizukuInstalled() = try { packageManager.getPackageInfo(SHIZUKU, 0); true } catch (_: Exception) { false }
+
     private fun dropOldModel() {
         val f = Data.modelFile(this)
         if (f.exists() && !training && !Net.fileOk(f)) {
@@ -151,15 +154,21 @@ class MainActivity : Activity() {
         if (p.getInt("recMode", 0) == 2) {
             val st = shizukuState()
             steps.addView(step(4, "Shizuku 연결", when (st) {
-                0 -> "Shizuku 앱을 깔고 \"시작\"을 누르세요 (눌러서 열기)"
+                0 -> if (shizukuInstalled()) "Shizuku 앱에서 \"시작\"을 누르세요 (눌러서 열기)" else "Shizuku가 없어요 (눌러서 설치 화면으로)"
                 1 -> "눌러서 권한 허용"
                 else -> null
             }, st == 2) {
                 when (shizukuState()) {
                     0 -> {
-                        val i = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-                            ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=moe.shizuku.privileged.api"))
-                        try { startActivity(i) } catch (_: Exception) { toast("Shizuku 앱을 열 수 없어요") }
+                        val open = packageManager.getLaunchIntentForPackage(SHIZUKU)
+                        if (open != null) startActivity(open)
+                        else try {
+                            // 플레이 스토어 앱의 Shizuku 설치 화면
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$SHIZUKU")).setPackage("com.android.vending"))
+                        } catch (_: Exception) {
+                            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$SHIZUKU"))) }
+                            catch (_: Exception) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$SHIZUKU"))) }
+                        }
                     }
                     1 -> try { rikka.shizuku.Shizuku.requestPermission(9) } catch (_: Throwable) { toast("Shizuku가 꺼져 있어요") }
                     else -> toast("이미 연결됐어요")
