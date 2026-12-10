@@ -163,7 +163,78 @@ class MainActivity : Activity() {
             confirm("모은 데이터를 전부 지울까요?") { Data.clear(this); refresh() }
         })
         settings.addView(line())
+        addSaves()
         refreshStats()
+    }
+
+    // ---------- 저장한 AI ----------
+    private fun busyMsg(): Boolean {
+        if (training) { toast("학습이 끝난 뒤에 하세요"); return true }
+        if (ImitService.alive) { toast("녹화·실행 패널을 끈 뒤에 하세요"); return true }
+        return false
+    }
+
+    private fun mb(b: Long) = if (b < 1_000_000) "${b / 1000}KB" else "${b / 1_000_000}MB"
+
+    private fun addSaves() {
+        val cur = p.getString("cur", null)
+        val list = Saves.list(this)
+        settings.addView(label("저장한 AI", 12f, SUB, true).apply { setPadding(0, dp(20), 0, dp(4)) })
+        settings.addView(line())
+        settings.addView(row("지금 AI 저장", "배운 AI + 모은 데이터를 이름 붙여 저장", "저장", true) { askName("새로 저장", "") { n ->
+            val id = Saves.save(this, n, p.getFloat("acc", -1f))
+            p.edit().putString("cur", id).apply(); toast("\"$n\" 저장했어요"); refresh()
+        } })
+        settings.addView(line())
+        if (list.isEmpty()) {
+            settings.addView(label("아직 저장한 AI가 없어요", 12f, SUB).apply { setPadding(0, dp(10), 0, dp(10)) })
+            settings.addView(line())
+        }
+        for (s in list) {
+            val now = s.id == cur
+            val sub = "장면 ${s.count} · 맞춘 ${if (s.acc >= 0 && s.hasModel) "${(s.acc * 100).toInt()}%" else "-"} · ${mb(s.bytes)}" +
+                if (now) " · 지금 쓰는 중" else ""
+            settings.addView(row(s.name, sub, if (now) "사용 중" else "꺼내기", now) {
+                if (now) slotMenu(s) else {
+                    if (busyMsg()) return@row
+                    confirm("\"${s.name}\"을 꺼낼까요? 지금 AI와 데이터는 이걸로 바뀌어요 (먼저 저장하세요)", "꺼내기") {
+                        val acc = Saves.load(this, s.id)
+                        p.edit().putFloat("acc", acc).putString("cur", s.id).apply()
+                        toast("\"${s.name}\" 꺼냈어요"); refresh()
+                    }
+                }
+            }.apply { setOnLongClickListener { slotMenu(s); true } })
+            settings.addView(line())
+        }
+        if (list.isNotEmpty()) settings.addView(label("길게 누르면 이름 바꾸기·덮어쓰기·삭제", 11f, SUB).apply { setPadding(0, dp(6), 0, 0) })
+    }
+
+    private fun slotMenu(s: Slot) {
+        AlertDialog.Builder(this).setTitle(s.name)
+            .setItems(arrayOf("이름 바꾸기", "지금 AI로 덮어쓰기", "삭제")) { _, w ->
+                when (w) {
+                    0 -> askName("이름 바꾸기", s.name) { n -> Saves.rename(this, s.id, n); refresh() }
+                    1 -> { if (!busyMsg()) confirm("\"${s.name}\"을 지금 AI와 데이터로 덮어쓸까요?", "덮어쓰기") {
+                        Saves.overwrite(this, s.id, p.getFloat("acc", -1f)); p.edit().putString("cur", s.id).apply(); refresh() } }
+                    else -> confirm("\"${s.name}\"을 삭제할까요?") {
+                        Saves.delete(this, s.id); if (p.getString("cur", null) == s.id) p.edit().remove("cur").apply(); refresh() }
+                }
+            }.setNegativeButton("닫기", null).show()
+    }
+
+    private fun askName(title: String, init: String, f: (String) -> Unit) {
+        if (title == "새로 저장" && busyMsg()) return
+        if (title == "새로 저장" && !Data.modelFile(this).exists() && Data.count(this) == 0) { toast("저장할 AI나 데이터가 없어요"); return }
+        val ed = android.widget.EditText(this).apply {
+            setText(init); setSelection(init.length); hint = "이름 (예: 낚시 AI)"; setSingleLine()
+            filters = arrayOf(android.text.InputFilter.LengthFilter(30))
+        }
+        val wrap = LinearLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(ed, LinearLayout.LayoutParams(-1, -2)) }
+        AlertDialog.Builder(this).setTitle(title).setView(wrap)
+            .setPositiveButton("확인") { _, _ ->
+                val n = ed.text.toString().trim()
+                if (n.isEmpty()) toast("이름을 적어 주세요") else f(n)
+            }.setNegativeButton("취소", null).show()
     }
 
     private fun refreshStats() {
@@ -227,8 +298,8 @@ class MainActivity : Activity() {
         setOnClickListener { f() }
     }
 
-    private fun confirm(msg: String, f: () -> Unit) {
-        AlertDialog.Builder(this).setMessage(msg).setPositiveButton("지우기") { _, _ -> f() }.setNegativeButton("취소", null).show()
+    private fun confirm(msg: String, ok: String = "지우기", f: () -> Unit) {
+        AlertDialog.Builder(this).setMessage(msg).setPositiveButton(ok) { _, _ -> f() }.setNegativeButton("취소", null).show()
     }
 
     private fun onMain() {
