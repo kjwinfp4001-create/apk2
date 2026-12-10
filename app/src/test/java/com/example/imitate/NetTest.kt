@@ -7,12 +7,21 @@ import org.junit.Test
 class NetTest {
     private fun scene(rnd: java.util.Random): Sample {
         val px = ByteArray(S * S) { (rnd.nextInt(30) + 20).toByte() }
-        return when (rnd.nextInt(3)) {
+        return when (rnd.nextInt(4)) {
             0 -> Sample(px, 0, 0, 0)
             1 -> {
                 val x = rnd.nextInt(S - 12); val y = rnd.nextInt(S - 12)
                 for (yy in y until y + 12) for (xx in x until x + 12) px[yy * S + xx] = 230.toByte()
                 Sample(px, 1, cellOf((x + 6f) / S, (y + 6f) / S), 0)
+            }
+            3 -> {
+                // 동시 탭: 흰 네모 두 개, 네모가 크면 꾹 누르기(3초)
+                val big = rnd.nextBoolean(); val sz = if (big) 14 else 8
+                val xa = rnd.nextInt(S / 2 - sz); val ya = rnd.nextInt(S - sz)
+                val xb = S / 2 + rnd.nextInt(S / 2 - sz); val yb = rnd.nextInt(S - sz)
+                for ((x, y) in listOf(xa to ya, xb to yb)) for (yy in y until y + sz) for (xx in x until x + sz) px[yy * S + xx] = 230.toByte()
+                val c1 = cellOf((xa + sz / 2f) / S, (ya + sz / 2f) / S); val c2 = cellOf((xb + sz / 2f) / S, (yb + sz / 2f) / S)
+                Sample(px, 3, minOf(c1, c2), maxOf(c1, c2), if (big) 3 else 0)
             }
             else -> {
                 val y = rnd.nextInt(S - 6); val x0 = rnd.nextInt(S / 2 - 10); val x1 = x0 + 30 + rnd.nextInt(S / 2 - 20)
@@ -24,14 +33,18 @@ class NetTest {
 
     @Test fun learnsFakeGame() {
         val rnd = java.util.Random(3)
-        val data = List(900) { scene(rnd) }
+        val data = List(1200) { scene(rnd) }
         val test = List(200) { scene(rnd) }
         val net = Net()
         val t0 = System.currentTimeMillis()
         Trainer.train(net, data, 8, {}, { false })
         val acc = Trainer.accuracy(net, test)
         println("학습 시간 ${System.currentTimeMillis() - t0}ms, 맞춘 비율 ${(acc * 100).toInt()}%")
+        val multi = test.filter { it.act == 3 }
+        val durOk = multi.count { net.predict(it.px).bestDur == it.dur }.toDouble() / multi.size
+        println("동시 탭 누르는 시간 맞춘 비율 ${(durOk * 100).toInt()}%")
         assertTrue("맞춘 비율이 너무 낮음: $acc", acc > 0.6)
+        assertTrue("누르는 시간을 못 배움: $durOk", durOk > 0.7)
     }
 
     @Test fun saveLoad() {

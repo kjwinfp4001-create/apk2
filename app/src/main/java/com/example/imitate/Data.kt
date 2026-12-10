@@ -15,18 +15,18 @@ object Data {
     @Synchronized fun count(c: Context) = (file(c).length() / REC).toInt()
 
     @Synchronized fun counts(c: Context): IntArray {
-        val r = IntArray(3)
+        val r = IntArray(ACTS)
         val f = file(c); if (!f.exists()) return r
         RandomAccessFile(f, "r").use { raf ->
             val n = (raf.length() / REC).toInt()
-            for (i in 0 until n) { raf.seek(i.toLong() * REC); r[raf.read().coerceIn(0, 2)]++ }
+            for (i in 0 until n) { raf.seek(i.toLong() * REC); r[(raf.read() and 15).coerceIn(0, ACTS - 1)]++ }
         }
         return r
     }
 
     @Synchronized fun add(c: Context, s: Sample) {
         if (count(c) >= MAX) return
-        file(c).appendBytes(byteArrayOf(s.act.toByte(), s.pos.toByte(), s.end.toByte()) + s.px)
+        file(c).appendBytes(byteArrayOf(head(s), s.pos.toByte(), s.end.toByte()) + s.px)
     }
 
     @Synchronized fun loadAll(c: Context): List<Sample> {
@@ -34,11 +34,14 @@ object Data {
         val b = f.readBytes()
         return (0 until b.size / REC).map { i ->
             val o = i * REC
-            Sample(b.copyOfRange(o + 3, o + REC), b[o].toInt() and 255, b[o + 1].toInt() and 255, b[o + 2].toInt() and 255)
+            Sample(b.copyOfRange(o + 3, o + REC), b[o].toInt() and 15, b[o + 1].toInt() and 255, b[o + 2].toInt() and 255, (b[o].toInt() shr 4) and 3)
         }
     }
 
     @Synchronized fun clear(c: Context) { file(c).delete() }
+
+    /** 첫 바이트: 아래 4비트 = 행동, 위 비트 = 누르는 시간 단계 (예전 데이터는 0 = 짧게) */
+    private fun head(s: Sample) = (s.act or (s.dur shl 4)).toByte()
 
     // ---------- 피드백 (RLHF): [행동][시작 칸][끝 칸][좋아요=1 / 싫어요=0][화면] ----------
     private const val FREC = 4 + S * S
@@ -46,7 +49,7 @@ object Data {
 
     @Synchronized fun addFb(c: Context, s: Sample, good: Boolean) {
         if (fbFile(c).length() / FREC >= MAX) return
-        fbFile(c).appendBytes(byteArrayOf(s.act.toByte(), s.pos.toByte(), s.end.toByte(), if (good) 1 else 0) + s.px)
+        fbFile(c).appendBytes(byteArrayOf(head(s), s.pos.toByte(), s.end.toByte(), if (good) 1 else 0) + s.px)
     }
 
     /** [좋아요 수, 싫어요 수] */
@@ -65,7 +68,7 @@ object Data {
         val b = f.readBytes()
         return (0 until b.size / FREC).map { i ->
             val o = i * FREC
-            Feedback(Sample(b.copyOfRange(o + 4, o + FREC), b[o].toInt() and 255, b[o + 1].toInt() and 255, b[o + 2].toInt() and 255), b[o + 3].toInt() == 1)
+            Feedback(Sample(b.copyOfRange(o + 4, o + FREC), b[o].toInt() and 15, b[o + 1].toInt() and 255, b[o + 2].toInt() and 255, (b[o].toInt() shr 4) and 3), b[o + 3].toInt() == 1)
         }
     }
 

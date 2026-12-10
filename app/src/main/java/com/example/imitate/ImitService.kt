@@ -62,8 +62,11 @@ class ImitService : Service() {
     private var lastTouchEnd = 0L; private var lastNone = 0L
     private var downFrame: ByteArray? = null
     private var downT = 0L
-    private val pts = ArrayList<Pair<Float, Float>>()
-    private var recTaps = 0; private var recDrags = 0; private var recNones = 0
+    /** 손가락 하나: 지나간 점들, 누른 시각, 뗀 시각 */
+    private class Ptr(val t0: Long) { val pts = ArrayList<Pair<Float, Float>>(); var t1 = -1L }
+    private val active = HashMap<Int, Ptr>()
+    private val finished = ArrayList<Ptr>()
+    private var recTaps = 0; private var recDrags = 0; private var recMulti = 0; private var recNones = 0
 
     // 실행
     private var net: Net? = null
@@ -223,19 +226,27 @@ class ImitService : Service() {
         val explore = rlhf && prefs.getBoolean("explore", true) && rnd.nextFloat() < 0.1f
         val a = if (explore) pick(o.act) else o.bestAct
         val conf = o.act[a]
-        judge = when (a) { 1 -> "탭"; 2 -> "드래그"; else -> "가만히" } + " ${(conf * 100).toInt()}%" + if (explore) " (탐험)" else ""
+        judge = actName(a) + " ${(conf * 100).toInt()}%" + if (explore) " (탐험)" else ""
         ui.post { updateStatus() }
         if (a == 0 || (!explore && conf < prefs.getInt("conf", 60) / 100f)) return
         val ts = TouchService.inst ?: return
         busy = true; lastAct = t; actions++
         val pos = if (explore) pick(o.pos) else o.bestPos
         val end = if (explore) pick(o.end) else o.bestEnd
-        synchronized(recent) { recent.add(t to Sample(f, a, pos, if (a == 2) end else 0)); if (recent.size > 30) recent.removeAt(0) }
-        val sx = cellX(pos) * scrW; val sy = cellY(pos) * scrH
+        val dur = if (explore) pick(o.dur) else o.bestDur
+        synchronized(recent) { recent.add(t to Sample(f, a, pos, if (a >= 2) end else 0, dur)); if (recent.size > 30) recent.removeAt(0) }
+        val p1 = cellX(pos) * scrW to cellY(pos) * scrH
+        val p2 = cellX(end) * scrW to cellY(end) * scrH
+        val ms = durMs(dur)
         val done = { ui.postDelayed({ busy = false }, 200); Unit }
-        if (a == 1) ts.gesture(listOf(sx to sy), 60, done)
-        else ts.gesture(listOf(sx to sy, cellX(end) * scrW to cellY(end) * scrH), 300, done)
+        when (a) {
+            1 -> ts.gesture(listOf(p1), ms, done)
+            2 -> ts.gesture(listOf(p1, p2), maxOf(300L, ms), done)
+            else -> ts.strokes(listOf(Stroke(listOf(p1), 0, ms), Stroke(listOf(p2), 0, ms)), done)
+        }
     }
+
+    private fun actName(a: Int) = when (a) { 1 -> "탭"; 2 -> "드래그"; 3 -> "동시 탭"; else -> "가만히" }
 
     /** 좋아요/싫어요: 직전 2초 동안 AI가 한 행동에 점수 붙여 저장 */
     private fun feedback(good: Boolean) {
@@ -277,47 +288,82 @@ class ImitService : Service() {
     }
 
     private fun onLayerTouch(e: MotionEvent) {
+        val t = now()
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                touching = true; downT = now()
+                touching = true; downT = t
                 downFrame = latest?.copyOf()
-                pts.clear(); pts.add(e.rawX to e.rawY)
+                active.clear(); finished.clear()
+                addPtr(e, e.actionIndex, t)
             }
-            MotionEvent.ACTION_MOVE -> {
-                val l = pts.lastOrNull() ?: return
-                if (pts.size < 60 && hypot(e.rawX - l.first, e.rawY - l.second) > dp(8f)) pts.add(e.rawX to e.rawY)
+            MotionEvent.ACTION_POINTER_DOWN -> addPtr(e, e.actionIndex, t)
+            MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) {
+                val p = active[e.getPointerId(i)] ?: continue
+                val l = p.pts.last()
+                if (p.pts.size < 60 && hypot(e.getRawX(i) - l.first, e.getRawY(i) - l.second) > dp(8f)) p.pts.add(e.getRawX(i) to e.getRawY(i))
             }
-            MotionEvent.ACTION_UP -> {
-                if (pts.isEmpty()) return
-                pts.add(e.rawX to e.rawY)
-                val dur = (now() - downT).coerceIn(1, 10_000)
-                val a = pts.first(); val b = pts.last()
-                val isDrag = hypot(b.first - a.first, b.second - a.second) > dp(24f)
-                val frame = downFrame
-                if (running && frame != null && scrW > 0) {
-                    val p = cellOf(a.first / scrW, a.second / scrH)
-                    if (!isDrag) { Data.add(this, Sample(frame, 1, p, 0)); recTaps++ }
-                    else if (prefs.getBoolean("drag", false)) {
-                        Data.add(this, Sample(frame, 2, p, cellOf(b.first / scrW, b.second / scrH))); recDrags++
-                    }
-                }
-                passThrough(if (isDrag) ArrayList(pts) else listOf(a), dur)
-                touching = false; lastTouchEnd = now(); pts.clear()
-                updateStatus()
-            }
-            MotionEvent.ACTION_CANCEL -> { touching = false; pts.clear(); lastTouchEnd = now() }
+            MotionEvent.ACTION_POINTER_UP -> endPtr(e, e.actionIndex, t)
+            MotionEvent.ACTION_UP -> { endPtr(e, e.actionIndex, t); finishGesture() }
+            MotionEvent.ACTION_CANCEL -> { touching = false; active.clear(); finished.clear(); lastTouchEnd = t }
         }
     }
 
-    /** 막을 잠깐 통과시키고 같은 터치를 게임에 보냄 */
-    private fun passThrough(path: List<Pair<Float, Float>>, dur: Long) {
+    private fun addPtr(e: MotionEvent, i: Int, t: Long) {
+        if (active.size + finished.size >= 10) return
+        active[e.getPointerId(i)] = Ptr(t).apply { pts.add(e.getRawX(i) to e.getRawY(i)) }
+    }
+
+    private fun endPtr(e: MotionEvent, i: Int, t: Long) {
+        val p = active.remove(e.getPointerId(i)) ?: return
+        p.pts.add(e.getRawX(i) to e.getRawY(i)); p.t1 = t
+        finished.add(p)
+    }
+
+    private fun isDrag(p: Ptr) = hypot(p.pts.last().first - p.pts[0].first, p.pts.last().second - p.pts[0].second) > dp(24f)
+    private fun cell(pt: Pair<Float, Float>) = cellOf(pt.first / scrW, pt.second / scrH)
+
+    /** 손가락을 다 떼면: 장면 저장 + 누른 그대로 게임에 보내기 */
+    private fun finishGesture() {
+        val list = finished.sortedBy { it.t0 }
+        touching = false; lastTouchEnd = now()
+        active.clear(); finished.clear()
+        if (list.isEmpty()) return
+        val frame = downFrame
+        if (running && frame != null && scrW > 0) record(frame, list)
+        val strokes = list.map { p ->
+            Stroke(if (isDrag(p)) ArrayList(p.pts) else listOf(p.pts[0]), p.t0 - downT, (p.t1 - p.t0).coerceAtLeast(1))
+        }
+        passThrough(strokes)
+        updateStatus()
+    }
+
+    private fun record(frame: ByteArray, list: List<Ptr>) {
+        val a = list[0]
+        val b = list.getOrNull(1)
+        // 두 손가락이 겹친 시간이 있고 둘 다 탭이면 동시 탭
+        if (b != null && b.t0 < a.t1 && !isDrag(a) && !isDrag(b)) {
+            val c1 = cell(a.pts[0]); val c2 = cell(b.pts[0])
+            val dur = durBin(maxOf(a.t1, b.t1) - a.t0)
+            Data.add(this, Sample(frame, 3, minOf(c1, c2), maxOf(c1, c2), dur)); recMulti++
+            return
+        }
+        val dur = durBin(a.t1 - a.t0)
+        if (!isDrag(a)) { Data.add(this, Sample(frame, 1, cell(a.pts[0]), 0, dur)); recTaps++ }
+        else if (prefs.getBoolean("drag", false)) {
+            Data.add(this, Sample(frame, 2, cell(a.pts[0]), cell(a.pts.last()), dur)); recDrags++
+        }
+    }
+
+    /** 막을 잠깐 통과시키고 같은 터치를 게임에 보냄 (동시 터치·꾹 누르기 그대로) */
+    private fun passThrough(strokes: List<Stroke>) {
         val ts = TouchService.inst
         if (ts == null) { updateStatus(); return }
+        val total = strokes.maxOf { it.start + it.dur }
         passing = true
         setTouchable(false)
         val back = Runnable { if (passing) { passing = false; if (running) setTouchable(true) } }
-        ui.postDelayed(back, dur + 1500)   // 혹시 끝 알림이 안 와도 다시 켜기
-        ui.postDelayed({ ts.gesture(path, dur) { ui.postDelayed({ ui.removeCallbacks(back); back.run() }, 30) } }, 30)
+        ui.postDelayed(back, total + 1500)   // 혹시 끝 알림이 안 와도 다시 켜기
+        ui.postDelayed({ ts.strokes(strokes) { ui.postDelayed({ ui.removeCallbacks(back); back.run() }, 30) } }, 30)
     }
 
     // ---------- 패널 ----------
@@ -411,7 +457,7 @@ class ImitService : Service() {
             if (warn != null) { text = warn; setTextColor(WARN) }
             else {
                 setTextColor(INK)
-                text = if (mode == 0) "모은 데이터 ${Data.count(this@ImitService)}\n탭 +$recTaps · 드래그 +$recDrags · 가만히 +$recNones"
+                text = if (mode == 0) "모은 데이터 ${Data.count(this@ImitService)}\n탭 +$recTaps · 드래그 +$recDrags · 동시 +$recMulti · 가만히 +$recNones"
                 else "판단 $judge\n누른 수 $actions" +
                     if (rlhf) "\n좋아요 $likes · 싫어요 $dislikes" + (if (fbMsg.isNotEmpty()) " · $fbMsg" else "") else ""
             }

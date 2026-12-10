@@ -12,8 +12,18 @@ const val S = 96
 const val G = 12
 const val CELLS = G * G
 
-/** 저장된 한 장면: 화면 + 행동 (0=가만히, 1=탭, 2=드래그) + 시작 칸 + 끝 칸 */
-class Sample(val px: ByteArray, val act: Int, val pos: Int, val end: Int)
+/** 행동 종류 수: 0=가만히, 1=탭, 2=드래그, 3=동시 탭 */
+const val ACTS = 4
+/** 누르는 시간 단계: 0=짧게, 1=0.6초, 2=1.5초, 3=3초 */
+const val DURS = 4
+fun durBin(ms: Long) = when { ms < 300 -> 0; ms < 1000 -> 1; ms < 2200 -> 2; else -> 3 }
+fun durMs(bin: Int) = longArrayOf(80, 600, 1500, 3000)[bin.coerceIn(0, 3)]
+
+/**
+ * 저장된 한 장면: 화면 + 행동 + 시작 칸 + 끝 칸 + 누르는 시간 단계
+ * 드래그: pos→end, 동시 탭: pos와 end 두 군데 (칸 번호 작은 쪽이 pos)
+ */
+class Sample(val px: ByteArray, val act: Int, val pos: Int, val end: Int, val dur: Int = 0)
 
 /** 사용자 피드백 (RLHF): AI가 한 행동 + 좋아요/싫어요 */
 class Feedback(val s: Sample, val good: Boolean)
@@ -112,7 +122,8 @@ class Dense(val inN: Int, val outN: Int, val relu: Boolean, rnd: java.util.Rando
     }
 }
 
-class Out(val act: FloatArray, val pos: FloatArray, val end: FloatArray) {
+class Out(val act: FloatArray, val pos: FloatArray, val end: FloatArray, val dur: FloatArray) {
+    val bestDur get() = dur.indices.maxBy { dur[it] }
     val bestAct get() = act.indices.maxBy { act[it] }
     val bestPos get() = pos.indices.maxBy { pos[it] }
     val bestEnd get() = end.indices.maxBy { end[it] }
@@ -126,10 +137,11 @@ class Net(seed: Long = 1) {
     val c3 = Conv(16, 32, 3, 2, c2.outW, rnd)    // 22 → 10
     private val flat = 32 * c3.outW * c3.outW
     val f1 = Dense(flat, 64, true, rnd)
-    val hAct = Dense(64, 3, false, rnd)
+    val hAct = Dense(64, ACTS, false, rnd)
+    val hDur = Dense(64, DURS, false, rnd)
     val hPos = Dense(64, CELLS, false, rnd)
     val hEnd = Dense(64, CELLS, false, rnd)
-    private val params = listOf(c1.w, c1.b, c2.w, c2.b, c3.w, c3.b, f1.w, f1.b, hAct.w, hAct.b, hPos.w, hPos.b, hEnd.w, hEnd.b)
+    private val params = listOf(c1.w, c1.b, c2.w, c2.b, c3.w, c3.b, f1.w, f1.b, hAct.w, hAct.b, hPos.w, hPos.b, hEnd.w, hEnd.b, hDur.w, hDur.b)
 
     private val x0 = FloatArray(S * S)
     private val d1 = FloatArray(c1.y.size); private val d2 = FloatArray(c2.y.size); private val d3 = FloatArray(c3.y.size)
@@ -148,7 +160,7 @@ class Net(seed: Long = 1) {
     fun predict(px: ByteArray): Out {
         load(px)
         val h = f1.forward(c3.forward(c2.forward(c1.forward(x0))))
-        return Out(softmax(hAct.forward(h)), softmax(hPos.forward(h)), softmax(hEnd.forward(h)))
+        return Out(softmax(hAct.forward(h)), softmax(hPos.forward(h)), softmax(hEnd.forward(h)), softmax(hDur.forward(h)))
     }
 
     /**
@@ -175,8 +187,10 @@ class Net(seed: Long = 1) {
         if (s.act != 0) {
             loss -= kotlin.math.ln(max(o.pos[s.pos], 1e-7f).toDouble())
             hPos.backward(f1.y, headGrad(o.pos, s.pos, neg, w), dh)
+            loss -= kotlin.math.ln(max(o.dur[s.dur], 1e-7f).toDouble())
+            hDur.backward(f1.y, headGrad(o.dur, s.dur, neg, w), dh)
         }
-        if (s.act == 2) {
+        if (s.act == 2 || s.act == 3) {
             loss -= kotlin.math.ln(max(o.end[s.end], 1e-7f).toDouble())
             hEnd.backward(f1.y, headGrad(o.end, s.end, neg, w), dh)
         }
@@ -223,7 +237,13 @@ class Net(seed: Long = 1) {
         true
     } catch (e: Exception) { false }
 
-    companion object { const val VERSION = 1 }
+    companion object {
+        const val VERSION = 2
+        /** 지금 형식의 AI 파일인지 */
+        fun fileOk(f: File): Boolean = try {
+            f.exists() && DataInputStream(f.inputStream()).use { it.readInt() == VERSION }
+        } catch (e: Exception) { false }
+    }
 }
 
 /** 학습: 진행률(0~1)을 알려 주고, 맞춘 비율(0~1)을 돌려줌 */
@@ -231,7 +251,7 @@ object Trainer {
     fun correct(o: Out, s: Sample): Boolean {
         if (o.bestAct != s.act) return false
         if (s.act != 0 && cheb(o.bestPos, s.pos) > 1) return false
-        if (s.act == 2 && cheb(o.bestEnd, s.end) > 1) return false
+        if ((s.act == 2 || s.act == 3) && cheb(o.bestEnd, s.end) > 1) return false
         return true
     }
 

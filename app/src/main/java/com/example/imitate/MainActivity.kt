@@ -107,7 +107,16 @@ class MainActivity : Activity() {
         setContentView(ScrollView(this).apply { isFillViewport = true; setBackgroundColor(BG); addView(root) })
     }
 
-    override fun onResume() { super.onResume(); refresh(); tick() }
+    override fun onResume() { super.onResume(); dropOldModel(); refresh(); tick() }
+
+    /** AI 형식이 바뀌었으면 예전 AI는 지우고 다시 학습하라고 알림 (모은 데이터는 그대로) */
+    private fun dropOldModel() {
+        val f = Data.modelFile(this)
+        if (f.exists() && !training && !Net.fileOk(f)) {
+            f.delete(); p.edit().remove("acc").apply()
+            toast("AI 형식이 바뀌었어요 (동시 탭·꾹 누르기). 다시 학습해 주세요")
+        }
+    }
     override fun onPause() { super.onPause(); ui.removeCallbacksAndMessages(null) }
 
     /** 학습 중엔 진행률이 바로바로 움직이게 */
@@ -140,7 +149,7 @@ class MainActivity : Activity() {
         }
         val c = Data.counts(this)
         help.text = when (mode) {
-            0 -> "내가 하는 걸 화면이랑 같이 저장해요 (탭 ${c[1]} · 드래그 ${c[2]} · 가만히 ${c[0]})"
+            0 -> "내가 하는 걸 화면이랑 같이 저장해요 (탭 ${c[1]} · 드래그 ${c[2]} · 동시 ${c[3]} · 가만히 ${c[0]})"
             1 -> "모은 데이터로 폰 안에서 학습해요 (화면을 켜 두세요)" +
                 if (p.getBoolean("rlhf", false)) Data.fbCounts(this).let { " · 피드백 좋아요 ${it[0]} · 싫어요 ${it[1]} 반영" } else ""
             else -> "AI가 화면을 보고 직접 눌러요"
@@ -215,6 +224,7 @@ class MainActivity : Activity() {
                     if (busyMsg()) return@row
                     confirm("\"${s.name}\"을 꺼낼까요? 지금 AI와 데이터는 이걸로 바뀌어요 (먼저 저장하세요)", "꺼내기") {
                         val acc = Saves.load(this, s.id)
+                        dropOldModel()
                         p.edit().putFloat("acc", acc).putString("cur", s.id).apply()
                         toast("\"${s.name}\" 꺼냈어요"); refresh()
                     }

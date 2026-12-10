@@ -19,7 +19,7 @@ object Saves {
                 File(d, "name.txt").takeIf { it.exists() }?.readText() ?: d.name,
                 (samples.length() / REC).toInt(),
                 File(d, "acc.txt").takeIf { it.exists() }?.readText()?.toFloatOrNull() ?: -1f,
-                File(d, "model.bin").exists(),
+                Net.fileOk(File(d, "model.bin")),
                 d.listFiles()?.sumOf { it.length() } ?: 0L)
         }
 
