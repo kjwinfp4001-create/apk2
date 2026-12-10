@@ -37,7 +37,7 @@ class NetTest {
         val test = List(200) { scene(rnd) }
         val net = Net()
         val t0 = System.currentTimeMillis()
-        Trainer.train(net, data, 8, {}, { false })
+        Trainer.train(net, data, 10, {}, { false })
         val acc = Trainer.accuracy(net, test)
         println("학습 시간 ${System.currentTimeMillis() - t0}ms, 맞춘 비율 ${(acc * 100).toInt()}%")
         val multi = test.filter { it.act == 3 }
@@ -60,7 +60,10 @@ class NetTest {
         val data = List(300) { scene(rnd) }
         val net = Net()
         Trainer.train(net, data, 4, {}, { false })
-        val tap = data.first { it.act == 1 }
+        // 실제처럼: AI가 고른 위치에 싫어요
+        val scr = data.first { it.act == 1 }
+        val choice = net.predict(scr.px).bestPos
+        val tap = Sample(scr.px, 1, choice, 0)
         val before = net.predict(tap.px).pos[tap.pos]
         // 같은 행동에 싫어요를 여러 번
         Trainer.train(net, emptyList(), 3, {}, { false }, List(20) { Feedback(tap, false) })
