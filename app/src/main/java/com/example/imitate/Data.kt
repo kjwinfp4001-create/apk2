@@ -1,0 +1,42 @@
+package com.example.imitate
+
+import android.content.Context
+import java.io.File
+import java.io.RandomAccessFile
+
+/** 모은 장면 저장소: 한 장면 = [행동 1바이트][시작 칸][끝 칸][화면 96×96] */
+object Data {
+    private const val REC = 3 + S * S
+    const val MAX = 4000
+
+    fun file(c: Context) = File(c.filesDir, "samples.bin")
+    fun modelFile(c: Context) = File(c.filesDir, "model.bin")
+
+    @Synchronized fun count(c: Context) = (file(c).length() / REC).toInt()
+
+    @Synchronized fun counts(c: Context): IntArray {
+        val r = IntArray(3)
+        val f = file(c); if (!f.exists()) return r
+        RandomAccessFile(f, "r").use { raf ->
+            val n = (raf.length() / REC).toInt()
+            for (i in 0 until n) { raf.seek(i.toLong() * REC); r[raf.read().coerceIn(0, 2)]++ }
+        }
+        return r
+    }
+
+    @Synchronized fun add(c: Context, s: Sample) {
+        if (count(c) >= MAX) return
+        file(c).appendBytes(byteArrayOf(s.act.toByte(), s.pos.toByte(), s.end.toByte()) + s.px)
+    }
+
+    @Synchronized fun loadAll(c: Context): List<Sample> {
+        val f = file(c); if (!f.exists()) return emptyList()
+        val b = f.readBytes()
+        return (0 until b.size / REC).map { i ->
+            val o = i * REC
+            Sample(b.copyOfRange(o + 3, o + REC), b[o].toInt() and 255, b[o + 1].toInt() and 255, b[o + 2].toInt() and 255)
+        }
+    }
+
+    @Synchronized fun clear(c: Context) { file(c).delete() }
+}

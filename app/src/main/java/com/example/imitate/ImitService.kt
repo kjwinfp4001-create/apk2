@@ -1,0 +1,382 @@
+package com.example.imitate
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Point
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.math.hypot
+
+/**
+ * 녹화(mode 0): 투명 막이 터치를 받아서 그 순간 화면과 함께 저장하고, 같은 터치를 게임에 그대로 보냄.
+ *   (누른 위치는 화면에 아무것도 표시하지 않음)
+ * 실행(mode 2): AI가 화면을 보고 가만히/탭/드래그를 골라서 직접 누름.
+ */
+class ImitService : Service() {
+    companion object { @Volatile var alive = false }
+
+    private lateinit var wm: WindowManager
+    private val ui = Handler(Looper.getMainLooper())
+    private lateinit var bg: Handler
+    private var proj: MediaProjection? = null
+    private var vd: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private var scrW = 0; private var scrH = 0
+
+    private var mode = 0
+    @Volatile private var running = false
+    private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
+
+    // 최신 화면 (96×96 흑백)
+    @Volatile private var latest: ByteArray? = null
+    private var lastFrameT = 0L
+
+    // 녹화
+    private var layer: View? = null
+    private var layerLp: WindowManager.LayoutParams? = null
+    @Volatile private var touching = false
+    @Volatile private var passing = false
+    private var lastTouchEnd = 0L; private var lastNone = 0L
+    private var downFrame: ByteArray? = null
+    private var downT = 0L
+    private val pts = ArrayList<Pair<Float, Float>>()
+    private var recTaps = 0; private var recDrags = 0; private var recNones = 0
+
+    // 실행
+    private var net: Net? = null
+    private var lastAct = 0L
+    @Volatile private var busy = false
+    @Volatile private var judge = "-"
+    private var actions = 0
+
+    // 패널
+    private var panel: LinearLayout? = null
+    private lateinit var panelLp: WindowManager.LayoutParams
+    private var stateText: TextView? = null
+    private var infoText: TextView? = null
+    private var startBtn: TextView? = null
+    private var body: LinearLayout? = null
+
+    private val INK = Color.rgb(17, 17, 17)
+    private val SUB = Color.rgb(85, 85, 85)
+    private val YEL = Color.rgb(255, 212, 0)
+    private val WARN = Color.rgb(178, 34, 34)
+    private val MONO = Typeface.MONOSPACE
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        bg = Handler(HandlerThread("cap").apply { start() }.looper)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("imit", "모방학습 AI", NotificationManager.IMPORTANCE_LOW))
+        val n = Notification.Builder(this, "imit").setContentTitle("모방학습 AI 실행 중")
+            .setSmallIcon(android.R.drawable.ic_menu_view).build()
+        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        else startForeground(1, n)
+
+        if (proj == null && intent != null) {
+            mode = intent.getIntExtra("mode", 0)
+            val code = intent.getIntExtra("code", 0)
+            @Suppress("DEPRECATION")
+            val data: Intent? = intent.getParcelableExtra("data")
+            if (data == null) { stopSelf(); return START_NOT_STICKY }
+            proj = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)
+            proj?.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() { ui.post { stopSelf() } }
+            }, ui)
+            if (mode == 2) {
+                val m = Net()
+                net = if (m.loadFrom(Data.modelFile(this))) m else null
+            }
+            setupCapture()
+            if (mode == 0) addLayer()
+            showPanel()
+            alive = true
+            updateStatus()
+        }
+        return START_NOT_STICKY
+    }
+
+    // ---------- 화면 캡처 ----------
+    private fun screenSize(): Point {
+        val p = Point()
+        if (Build.VERSION.SDK_INT >= 30) { val b = wm.currentWindowMetrics.bounds; p.set(b.width(), b.height()) }
+        else { @Suppress("DEPRECATION") wm.defaultDisplay.getRealSize(p) }
+        return p
+    }
+
+    private val SCALE = 0.25f
+
+    @SuppressLint("WrongConstant")
+    private fun setupCapture() {
+        val s = screenSize(); scrW = s.x; scrH = s.y
+        val w = (s.x * SCALE).toInt().coerceAtLeast(S); val h = (s.y * SCALE).toInt().coerceAtLeast(S)
+        val dpi = (resources.displayMetrics.densityDpi * SCALE).toInt().coerceAtLeast(60)
+        val old = reader
+        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2).apply {
+            setOnImageAvailableListener({ onFrame() }, bg)
+        }
+        if (vd == null) vd = proj?.createVirtualDisplay("imit", w, h, dpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, bg)
+        else { vd?.resize(w, h, dpi); vd?.surface = reader!!.surface }
+        old?.close()
+    }
+
+    private var row = ByteArray(0)
+
+    /** 캡처 화면 → 96×96 흑백 (칸마다 4점 평균) */
+    private fun shrink(img: android.media.Image): ByteArray {
+        val pl = img.planes[0]; val buf = pl.buffer; val rs = pl.rowStride; val ps = pl.pixelStride
+        val w = img.width; val h = img.height
+        if (row.size < w * ps) row = ByteArray(w * ps)
+        val acc = IntArray(S * S)
+        for (sy in 0 until S * 2) {
+            val y = ((sy + 0.5f) * h / (S * 2)).toInt().coerceIn(0, h - 1)
+            buf.position(y * rs); buf.get(row, 0, w * ps)
+            val r = sy / 2
+            for (sx in 0 until S * 2) {
+                val x = ((sx + 0.5f) * w / (S * 2)).toInt().coerceIn(0, w - 1) * ps
+                val g = ((row[x].toInt() and 255) * 3 + (row[x + 1].toInt() and 255) * 6 + (row[x + 2].toInt() and 255)) / 10
+                acc[r * S + sx / 2] += g
+            }
+        }
+        return ByteArray(S * S) { (acc[it] / 4).toByte() }
+    }
+
+    private fun now() = System.nanoTime() / 1_000_000
+
+    private fun onFrame() {
+        val img = try { reader?.acquireLatestImage() } catch (e: Exception) { null } ?: return
+        try {
+            val s = screenSize()
+            if (s.x != scrW || s.y != scrH) { bg.post { setupCapture() }; return }
+            val t = now()
+            if (t - lastFrameT < 100) return
+            lastFrameT = t
+            val f = shrink(img)
+            latest = f
+            if (!running) return
+            if (mode == 0) {
+                // 아무것도 안 누를 때의 화면도 "가만히"로 가끔 저장
+                if (!touching && !passing && t - lastTouchEnd > 800 && t - lastNone > 1500) {
+                    lastNone = t; Data.add(this, Sample(f, 0, 0, 0)); recNones++
+                    ui.post { updateStatus() }
+                }
+            } else runStep(f, t)
+        } finally { img.close() }
+    }
+
+    // ---------- 실행 ----------
+    private fun runStep(f: ByteArray, t: Long) {
+        val m = net ?: return
+        if (busy || t - lastAct < 300) return
+        val o = m.predict(f)
+        val a = o.bestAct; val conf = o.act[a]
+        judge = when (a) { 1 -> "탭"; 2 -> "드래그"; else -> "가만히" } + " ${(conf * 100).toInt()}%"
+        ui.post { updateStatus() }
+        if (a == 0 || conf < prefs.getInt("conf", 60) / 100f) return
+        val ts = TouchService.inst ?: return
+        busy = true; lastAct = t; actions++
+        val sx = cellX(o.bestPos) * scrW; val sy = cellY(o.bestPos) * scrH
+        val done = { ui.postDelayed({ busy = false }, 200); Unit }
+        if (a == 1) ts.gesture(listOf(sx to sy), 60, done)
+        else ts.gesture(listOf(sx to sy, cellX(o.bestEnd) * scrW to cellY(o.bestEnd) * scrH), 300, done)
+    }
+
+    // ---------- 녹화: 투명 막 ----------
+    private fun ovType() = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+    private fun dp(v: Float) = v * resources.displayMetrics.density
+    private fun dpi(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun addLayer() {
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, ovType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        if (Build.VERSION.SDK_INT >= 28) lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        val v = View(this)   // 아무것도 그리지 않음 (누른 위치 표시 없음)
+        v.setOnTouchListener { _, e -> onLayerTouch(e); true }
+        wm.addView(v, lp)
+        layer = v; layerLp = lp
+    }
+
+    private fun setTouchable(on: Boolean) {
+        val v = layer ?: return; val lp = layerLp ?: return
+        val f = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        lp.flags = if (on) lp.flags and f.inv() else lp.flags or f
+        try { wm.updateViewLayout(v, lp) } catch (_: Exception) {}
+    }
+
+    private fun onLayerTouch(e: MotionEvent) {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touching = true; downT = now()
+                downFrame = latest?.copyOf()
+                pts.clear(); pts.add(e.rawX to e.rawY)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val l = pts.lastOrNull() ?: return
+                if (pts.size < 60 && hypot(e.rawX - l.first, e.rawY - l.second) > dp(8f)) pts.add(e.rawX to e.rawY)
+            }
+            MotionEvent.ACTION_UP -> {
+                if (pts.isEmpty()) return
+                pts.add(e.rawX to e.rawY)
+                val dur = (now() - downT).coerceIn(1, 10_000)
+                val a = pts.first(); val b = pts.last()
+                val isDrag = hypot(b.first - a.first, b.second - a.second) > dp(24f)
+                val frame = downFrame
+                if (running && frame != null && scrW > 0) {
+                    val p = cellOf(a.first / scrW, a.second / scrH)
+                    if (!isDrag) { Data.add(this, Sample(frame, 1, p, 0)); recTaps++ }
+                    else if (prefs.getBoolean("drag", false)) {
+                        Data.add(this, Sample(frame, 2, p, cellOf(b.first / scrW, b.second / scrH))); recDrags++
+                    }
+                }
+                passThrough(if (isDrag) ArrayList(pts) else listOf(a), dur)
+                touching = false; lastTouchEnd = now(); pts.clear()
+                updateStatus()
+            }
+            MotionEvent.ACTION_CANCEL -> { touching = false; pts.clear(); lastTouchEnd = now() }
+        }
+    }
+
+    /** 막을 잠깐 통과시키고 같은 터치를 게임에 보냄 */
+    private fun passThrough(path: List<Pair<Float, Float>>, dur: Long) {
+        val ts = TouchService.inst
+        if (ts == null) { updateStatus(); return }
+        passing = true
+        setTouchable(false)
+        val back = Runnable { if (passing) { passing = false; if (running) setTouchable(true) } }
+        ui.postDelayed(back, dur + 1500)   // 혹시 끝 알림이 안 와도 다시 켜기
+        ui.postDelayed({ ts.gesture(path, dur) { ui.postDelayed({ ui.removeCallbacks(back); back.run() }, 30) } }, 30)
+    }
+
+    // ---------- 패널 ----------
+    private fun label(t: String, size: Float, color: Int, bold: Boolean = false, mono: Boolean = false) = TextView(this).apply {
+        text = t; textSize = size; setTextColor(color)
+        typeface = if (mono) MONO else if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+    }
+    private fun round(color: Int, r: Float, stroke: Int = INK, sw: Int = 1) = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(r); setStroke(dpi(sw), stroke)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showPanel() {
+        panelLp = WindowManager.LayoutParams(dpi(220), WindowManager.LayoutParams.WRAP_CONTENT, ovType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START; x = dpi(16); y = dpi(16) }
+        val p = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = round(Color.WHITE, 4f, INK, 2)
+            setPadding(dpi(2), dpi(2), dpi(2), dpi(2))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpi(10), dpi(6), dpi(6), dpi(6))
+        }
+        stateText = label("멈춤", 13f, INK, true)
+        header.addView(stateText)
+        header.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        fun sq(t: String, desc: String, f: () -> Unit) = label(t, 14f, INK, true).apply {
+            gravity = Gravity.CENTER; contentDescription = desc; background = round(Color.WHITE, 2f)
+            layoutParams = LinearLayout.LayoutParams(dpi(30), dpi(30)).apply { leftMargin = dpi(6) }
+            setOnClickListener { f() }
+        }
+        header.addView(sq("–", "접기") { body?.let { it.visibility = if (it.visibility == View.VISIBLE) View.GONE else View.VISIBLE } })
+        header.addView(sq("×", "종료") { stopSelf() })
+        p.addView(header)
+        p.addView(View(this).apply { setBackgroundColor(INK); layoutParams = LinearLayout.LayoutParams(-1, dpi(2)) })
+
+        val b = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dpi(8), dpi(8), dpi(8), dpi(8)) }
+        infoText = label("", 12f, INK, mono = true).apply { setPadding(dpi(2), 0, 0, dpi(8)); setLineSpacing(0f, 1.25f) }
+        b.addView(infoText)
+        startBtn = label("시작", 15f, INK, true).apply {
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(-1, dpi(44))
+            setOnClickListener { toggleRun() }
+        }
+        b.addView(startBtn)
+        p.addView(b); body = b
+
+        var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
+        header.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = panelLp.x; oy = panelLp.y }
+                MotionEvent.ACTION_MOVE -> { panelLp.x = ox + (e.rawX - sx).toInt(); panelLp.y = oy + (e.rawY - sy).toInt(); wm.updateViewLayout(p, panelLp) }
+            }
+            true
+        }
+        wm.addView(p, panelLp)   // 투명 막보다 나중에 붙여서 패널이 위에 있음
+        panel = p
+    }
+
+    private fun toggleRun() {
+        if (mode == 2 && net == null) { updateStatus(); return }
+        running = !running
+        if (mode == 0) setTouchable(running)
+        updateStatus()
+    }
+
+    private fun updateStatus() {
+        val name = if (mode == 0) "녹화" else "실행"
+        stateText?.text = if (running) "$name 중" else "$name 멈춤"
+        val warn = when {
+            TouchService.inst == null -> "접근성 서비스가 꺼져 있어요"
+            mode == 2 && net == null -> "먼저 앱에서 학습하세요"
+            else -> null
+        }
+        infoText?.apply {
+            if (warn != null) { text = warn; setTextColor(WARN) }
+            else {
+                setTextColor(INK)
+                text = if (mode == 0) "모은 데이터 ${Data.count(this@ImitService)}\n탭 +$recTaps · 드래그 +$recDrags · 가만히 +$recNones"
+                else "판단 $judge\n누른 수 $actions"
+            }
+        }
+        startBtn?.apply {
+            text = if (running) "정지" else "시작"
+            background = if (running) round(INK, 2f, INK, 2) else round(YEL, 2f, INK, 2)
+            setTextColor(if (running) Color.WHITE else INK)
+        }
+    }
+
+    override fun onDestroy() {
+        alive = false; running = false
+        try { panel?.let { wm.removeView(it) } } catch (_: Exception) {}
+        try { layer?.let { wm.removeView(it) } } catch (_: Exception) {}
+        vd?.release(); reader?.close(); proj?.stop()
+        bg.looper.quitSafely()
+        super.onDestroy()
+    }
+}
