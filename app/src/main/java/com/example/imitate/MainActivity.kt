@@ -141,7 +141,8 @@ class MainActivity : Activity() {
         val c = Data.counts(this)
         help.text = when (mode) {
             0 -> "내가 하는 걸 화면이랑 같이 저장해요 (탭 ${c[1]} · 드래그 ${c[2]} · 가만히 ${c[0]})"
-            1 -> "모은 데이터로 폰 안에서 학습해요 (화면을 켜 두세요)"
+            1 -> "모은 데이터로 폰 안에서 학습해요 (화면을 켜 두세요)" +
+                if (p.getBoolean("rlhf", false)) Data.fbCounts(this).let { " · 피드백 좋아요 ${it[0]} · 싫어요 ${it[1]} 반영" } else ""
             else -> "AI가 화면을 보고 직접 눌러요"
         }
 
@@ -155,6 +156,21 @@ class MainActivity : Activity() {
             p.edit().putInt("conf", if (conf >= 90) 40 else conf + 10).apply(); refresh()
         })
         settings.addView(line())
+        val rl = p.getBoolean("rlhf", false)
+        settings.addView(row("피드백 학습 (RLHF)", "켜면 실행 패널에 좋아요·싫어요가 생기고, 학습할 때 반영돼요",
+            if (rl) "켜짐" else "꺼짐", rl) { p.edit().putBoolean("rlhf", !rl).apply(); refresh() })
+        settings.addView(line())
+        if (rl) {
+            val ex = p.getBoolean("explore", true)
+            settings.addView(row("탐험", "실행할 때 10%는 다른 행동·위치를 시도해서 더 좋은 방법을 찾음",
+                if (ex) "켜짐" else "꺼짐", ex) { p.edit().putBoolean("explore", !ex).apply(); refresh() })
+            settings.addView(line())
+            val fc = Data.fbCounts(this)
+            settings.addView(row("피드백 지우기", "좋아요 ${fc[0]} · 싫어요 ${fc[1]}", "지우기", false) {
+                confirm("피드백을 전부 지울까요?") { Data.clearFb(this); refresh() }
+            })
+            settings.addView(line())
+        }
         settings.addView(row("학습 초기화", "배운 AI를 지움 (모은 데이터는 남음)", "지우기", false) {
             confirm("배운 AI를 지울까요?") { Data.modelFile(this).delete(); p.edit().remove("acc").apply(); refresh() }
         })
@@ -321,6 +337,7 @@ class MainActivity : Activity() {
     private fun startTraining() {
         if (ImitService.alive) { toast("녹화·실행 패널을 끈 뒤에 학습하세요"); return }
         val data = Data.loadAll(this)
+        val fb = if (p.getBoolean("rlhf", false)) Data.loadFb(this) else emptyList()
         val acts = data.count { it.act != 0 }
         if (data.size < 20 || acts < 5) { toast("데이터가 부족해요 (장면 20개, 탭·드래그 5개 이상)"); return }
         training = true; stopReq = false; progress = 0.0
@@ -329,7 +346,7 @@ class MainActivity : Activity() {
         Thread {
             val net = Net()
             val epochs = (4000 / data.size).coerceIn(5, 15)
-            val acc = Trainer.train(net, data, epochs, { progress = it }, { stopReq })
+            val acc = Trainer.train(net, data, epochs, { progress = it }, { stopReq }, fb)
             if (!stopReq) {
                 net.save(Data.modelFile(app))
                 app.getSharedPreferences("cfg", MODE_PRIVATE).edit().putFloat("acc", acc.toFloat()).apply()

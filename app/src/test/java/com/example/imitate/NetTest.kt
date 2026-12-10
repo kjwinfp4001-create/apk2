@@ -41,4 +41,28 @@ class NetTest {
         val px = ByteArray(S * S) { (it % 251).toByte() }
         assertTrue(a.predict(px).act.contentEquals(b.predict(px).act))
     }
+
+    @Test fun dislikeLowersChoice() {
+        val rnd = java.util.Random(4)
+        val data = List(300) { scene(rnd) }
+        val net = Net()
+        Trainer.train(net, data, 4, {}, { false })
+        val tap = data.first { it.act == 1 }
+        val before = net.predict(tap.px).pos[tap.pos]
+        // 같은 행동에 싫어요를 여러 번
+        Trainer.train(net, emptyList(), 3, {}, { false }, List(20) { Feedback(tap, false) })
+        val after = net.predict(tap.px).pos[tap.pos]
+        println("싫어요 전 ${(before * 100).toInt()}% → 후 ${(after * 100).toInt()}%")
+        assertTrue("싫어요 뒤에 확률이 안 줄었음: $before → $after", after < before)
+    }
+
+    @Test fun likeRaisesChoice() {
+        val rnd = java.util.Random(6)
+        val net = Net()
+        val tap = generateSequence { scene(rnd) }.first { it.act == 1 }
+        val before = net.predict(tap.px).pos[tap.pos]
+        Trainer.train(net, emptyList(), 3, {}, { false }, List(20) { Feedback(tap, true) })
+        val after = net.predict(tap.px).pos[tap.pos]
+        assertTrue("좋아요 뒤에 확률이 안 늘었음: $before → $after", after > before)
+    }
 }

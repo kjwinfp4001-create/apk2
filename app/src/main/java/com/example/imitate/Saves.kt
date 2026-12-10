@@ -30,6 +30,7 @@ object Saves {
         synchronized(Data) {
             Data.modelFile(c).takeIf { it.exists() }?.copyTo(File(d, "model.bin"), true)
             Data.file(c).takeIf { it.exists() }?.copyTo(File(d, "samples.bin"), true)
+            Data.fbFile(c).takeIf { it.exists() }?.copyTo(File(d, "feedback.bin"), true)
         }
         File(d, "acc.txt").writeText(acc.toString())
         File(d, "name.txt").writeText(name)
@@ -43,6 +44,8 @@ object Saves {
             val m = File(d, "model.bin"); val s = File(d, "samples.bin")
             if (m.exists()) m.copyTo(Data.modelFile(c), true) else Data.modelFile(c).delete()
             if (s.exists()) s.copyTo(Data.file(c), true) else Data.file(c).delete()
+            val fb = File(d, "feedback.bin")
+            if (fb.exists()) fb.copyTo(Data.fbFile(c), true) else Data.fbFile(c).delete()
         }
         return File(d, "acc.txt").takeIf { it.exists() }?.readText()?.toFloatOrNull() ?: -1f
     }
@@ -54,6 +57,8 @@ object Saves {
             val m = Data.modelFile(c); val s = Data.file(c)
             if (m.exists()) m.copyTo(File(d, "model.bin"), true) else File(d, "model.bin").delete()
             if (s.exists()) s.copyTo(File(d, "samples.bin"), true) else File(d, "samples.bin").delete()
+            val fb = Data.fbFile(c)
+            if (fb.exists()) fb.copyTo(File(d, "feedback.bin"), true) else File(d, "feedback.bin").delete()
         }
         File(d, "acc.txt").writeText(acc.toString())
     }

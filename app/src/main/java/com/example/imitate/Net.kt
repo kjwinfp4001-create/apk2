@@ -15,6 +15,9 @@ const val CELLS = G * G
 /** 저장된 한 장면: 화면 + 행동 (0=가만히, 1=탭, 2=드래그) + 시작 칸 + 끝 칸 */
 class Sample(val px: ByteArray, val act: Int, val pos: Int, val end: Int)
 
+/** 사용자 피드백 (RLHF): AI가 한 행동 + 좋아요/싫어요 */
+class Feedback(val s: Sample, val good: Boolean)
+
 fun cellOf(nx: Float, ny: Float): Int {
     val cx = (nx * G).toInt().coerceIn(0, G - 1)
     val cy = (ny * G).toInt().coerceIn(0, G - 1)
@@ -148,22 +151,34 @@ class Net(seed: Long = 1) {
         return Out(softmax(hAct.forward(h)), softmax(hPos.forward(h)), softmax(hEnd.forward(h)))
     }
 
-    /** 한 장면 학습 (기울기만 쌓음), 손실 반환 */
-    fun accumulate(s: Sample): Double {
+    /**
+     * 출력 칸 k에 대한 기울기.
+     * 좋은 행동(neg=false): k가 더 잘 나오게 (-log p)
+     * 싫어요 받은 행동(neg=true): k가 덜 나오게 (-log(1-p), 너무 세지 않게 10배까지만)
+     */
+    private fun headGrad(p: FloatArray, k: Int, neg: Boolean, w: Float): FloatArray {
+        val g = FloatArray(p.size)
+        if (!neg) { for (i in p.indices) g[i] = p[i] * w; g[k] -= w }
+        else {
+            val f = minOf(p[k] / max(1f - p[k], 1e-4f), 10f) * w
+            for (i in p.indices) g[i] = -p[i] * f; g[k] += f
+        }
+        return g
+    }
+
+    /** 한 장면 학습 (기울기만 쌓음), 손실 반환. neg=true면 이 행동을 덜 하게 */
+    fun accumulate(s: Sample, neg: Boolean = false, w: Float = 1f): Double {
         val o = predict(s.px)
         var loss = -kotlin.math.ln(max(o.act[s.act], 1e-7f).toDouble())
         dh.fill(0f)
-        val gA = o.act.copyOf(); gA[s.act] -= 1f
-        hAct.backward(f1.y, gA, dh)
+        hAct.backward(f1.y, headGrad(o.act, s.act, neg, w), dh)
         if (s.act != 0) {
             loss -= kotlin.math.ln(max(o.pos[s.pos], 1e-7f).toDouble())
-            val gP = o.pos.copyOf(); gP[s.pos] -= 1f
-            hPos.backward(f1.y, gP, dh)
+            hPos.backward(f1.y, headGrad(o.pos, s.pos, neg, w), dh)
         }
         if (s.act == 2) {
             loss -= kotlin.math.ln(max(o.end[s.end], 1e-7f).toDouble())
-            val gE = o.end.copyOf(); gE[s.end] -= 1f
-            hEnd.backward(f1.y, gE, dh)
+            hEnd.backward(f1.y, headGrad(o.end, s.end, neg, w), dh)
         }
         d3.fill(0f)
         f1.backward(c3.y, dh, d3)
@@ -223,25 +238,30 @@ object Trainer {
     fun accuracy(net: Net, list: List<Sample>): Double =
         if (list.isEmpty()) 0.0 else list.count { correct(net.predict(it.px), it) }.toDouble() / list.size
 
-    fun train(net: Net, all: List<Sample>, epochs: Int, onProgress: (Double) -> Unit, stop: () -> Boolean): Double {
+    private class Item(val s: Sample, val neg: Boolean, val w: Float)
+
+    /** fb: 피드백 (RLHF). 좋아요는 2배로 따라 하고, 싫어요는 덜 하게 */
+    fun train(net: Net, all: List<Sample>, epochs: Int, onProgress: (Double) -> Unit, stop: () -> Boolean,
+              fb: List<Feedback> = emptyList()): Double {
         val rnd = java.util.Random(7)
         val shuffled = all.shuffled(rnd)
         val nVal = if (all.size >= 30) all.size / 10 else 0
         val valSet = shuffled.take(nVal)
         val trainSet = shuffled.drop(nVal)
-        val acts = trainSet.filter { it.act != 0 }
-        val nones = trainSet.filter { it.act == 0 }
+        val acts = trainSet.filter { it.act != 0 }.map { Item(it, false, 1f) }
+        val nones = trainSet.filter { it.act == 0 }.map { Item(it, false, 1f) }
+        val fbItems = fb.map { if (it.good) Item(it.s, false, 2f) else Item(it.s, true, 1f) }
         val batch = 16
-        val perEpoch = acts.size + minOf(nones.size, max(acts.size, 10))
+        val perEpoch = acts.size + minOf(nones.size, max(acts.size, 10)) + fbItems.size
         val total = (perEpoch * epochs).coerceAtLeast(1)
         var done = 0
         for (e in 0 until epochs) {
             // 가만히 장면이 너무 많으면 행동 장면 수만큼만 섞어서 씀
-            val ep = (acts + nones.shuffled(rnd).take(max(acts.size, 10))).shuffled(rnd)
+            val ep = (acts + nones.shuffled(rnd).take(max(acts.size, 10)) + fbItems).shuffled(rnd)
             var inBatch = 0
-            for (s in ep) {
+            for (it in ep) {
                 if (stop()) return accuracy(net, valSet.ifEmpty { trainSet })
-                net.accumulate(s); inBatch++; done++
+                net.accumulate(it.s, it.neg, it.w); inBatch++; done++
                 if (inBatch == batch) { net.step(batch); inBatch = 0 }
                 if (done % 8 == 0) onProgress(done.toDouble() / total)
             }

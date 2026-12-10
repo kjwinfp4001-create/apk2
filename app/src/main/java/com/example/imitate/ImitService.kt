@@ -71,6 +71,14 @@ class ImitService : Service() {
     @Volatile private var busy = false
     @Volatile private var judge = "-"
     private var actions = 0
+    // RLHF: 최근 AI 행동 (시간, 장면) → 좋아요/싫어요를 누르면 직전 2초 행동에 붙음
+    private val recent = ArrayList<Pair<Long, Sample>>()
+    private var likes = 0; private var dislikes = 0
+    private val rlhf get() = prefs.getBoolean("rlhf", false)
+    private val rnd = java.util.Random()
+    private fun pick(p: FloatArray): Int {
+        var r = rnd.nextFloat(); for (i in p.indices) { r -= p[i]; if (r <= 0f) return i }; return p.size - 1
+    }
 
     // 패널
     private var panel: LinearLayout? = null
@@ -211,17 +219,35 @@ class ImitService : Service() {
         val m = net ?: return
         if (busy || t - lastAct < 300) return
         val o = m.predict(f)
-        val a = o.bestAct; val conf = o.act[a]
-        judge = when (a) { 1 -> "탭"; 2 -> "드래그"; else -> "가만히" } + " ${(conf * 100).toInt()}%"
+        // 탐험(피드백 학습이 켜져 있을 때만): 10%는 확률대로 다른 행동·위치를 시도
+        val explore = rlhf && prefs.getBoolean("explore", true) && rnd.nextFloat() < 0.1f
+        val a = if (explore) pick(o.act) else o.bestAct
+        val conf = o.act[a]
+        judge = when (a) { 1 -> "탭"; 2 -> "드래그"; else -> "가만히" } + " ${(conf * 100).toInt()}%" + if (explore) " (탐험)" else ""
         ui.post { updateStatus() }
-        if (a == 0 || conf < prefs.getInt("conf", 60) / 100f) return
+        if (a == 0 || (!explore && conf < prefs.getInt("conf", 60) / 100f)) return
         val ts = TouchService.inst ?: return
         busy = true; lastAct = t; actions++
-        val sx = cellX(o.bestPos) * scrW; val sy = cellY(o.bestPos) * scrH
+        val pos = if (explore) pick(o.pos) else o.bestPos
+        val end = if (explore) pick(o.end) else o.bestEnd
+        synchronized(recent) { recent.add(t to Sample(f, a, pos, if (a == 2) end else 0)); if (recent.size > 30) recent.removeAt(0) }
+        val sx = cellX(pos) * scrW; val sy = cellY(pos) * scrH
         val done = { ui.postDelayed({ busy = false }, 200); Unit }
         if (a == 1) ts.gesture(listOf(sx to sy), 60, done)
-        else ts.gesture(listOf(sx to sy, cellX(o.bestEnd) * scrW to cellY(o.bestEnd) * scrH), 300, done)
+        else ts.gesture(listOf(sx to sy, cellX(end) * scrW to cellY(end) * scrH), 300, done)
     }
+
+    /** 좋아요/싫어요: 직전 2초 동안 AI가 한 행동에 점수 붙여 저장 */
+    private fun feedback(good: Boolean) {
+        val t = now()
+        val list = synchronized(recent) { recent.filter { t - it.first <= 2000 }.also { recent.removeAll(it.toSet()) } }
+        if (list.isEmpty()) { fbMsg = "직전 2초에 AI가 누른 게 없어요"; updateStatus(); return }
+        for (x in list) Data.addFb(this, x.second, good)
+        if (good) likes += list.size else dislikes += list.size
+        fbMsg = (if (good) "좋아요" else "싫어요") + " +${list.size}"
+        updateStatus()
+    }
+    private var fbMsg = ""
 
     // ---------- 녹화: 투명 막 ----------
     private fun ovType() = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -339,6 +365,19 @@ class ImitService : Service() {
             setOnClickListener { toggleRun() }
         }
         b.addView(startBtn)
+        if (mode == 2 && rlhf) {
+            val fr = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(-1, dpi(44)).apply { topMargin = dpi(6) }
+            }
+            fun fbBtn(t: String, good: Boolean, left: Int) = label(t, 13f, INK, true).apply {
+                gravity = Gravity.CENTER; background = round(Color.WHITE, 2f)
+                layoutParams = LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = left }
+                setOnClickListener { feedback(good) }
+            }
+            fr.addView(fbBtn("좋아요", true, 0)); fr.addView(fbBtn("싫어요", false, dpi(6)))
+            b.addView(fr)
+        }
         p.addView(b); body = b
 
         var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
@@ -373,7 +412,8 @@ class ImitService : Service() {
             else {
                 setTextColor(INK)
                 text = if (mode == 0) "모은 데이터 ${Data.count(this@ImitService)}\n탭 +$recTaps · 드래그 +$recDrags · 가만히 +$recNones"
-                else "판단 $judge\n누른 수 $actions"
+                else "판단 $judge\n누른 수 $actions" +
+                    if (rlhf) "\n좋아요 $likes · 싫어요 $dislikes" + (if (fbMsg.isNotEmpty()) " · $fbMsg" else "") else ""
             }
         }
         startBtn?.apply {
